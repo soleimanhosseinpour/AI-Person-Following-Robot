@@ -1,0 +1,270 @@
+import cv2
+import paramiko
+import time
+from ultralytics import YOLO
+
+PI_IP = "YOUR IP"
+PI_USER = "YOUR USERNAME"
+PI_PASSWORD = "YOUR PASSWORD"
+
+CAMERA_URL = "YOUR URL CAMERA"
+
+SCAN_TIME = 5
+CONFIDENCE = 0.5
+
+REMOTE_CONTROLLER_CODE = """
+from picarx import Picarx
+import sys
+import time
+
+px = Picarx()
+
+current_pan = 0
+current_tilt = 0
+current_steer = 0
+
+HEAD_UP = 35
+
+def smooth_move(current, target, setter, delay=0.07):
+    if target == current:
+        return current
+
+    step = 1 if target > current else -1
+
+    for angle in range(current, target + step, step):
+        setter(angle)
+        time.sleep(delay)
+
+    return target
+
+def keep_head_up():
+    global current_tilt
+    current_tilt = smooth_move(current_tilt, HEAD_UP, px.set_cam_tilt_angle, 0.07)
+
+def move_head(target):
+    global current_pan
+    keep_head_up()
+    current_pan = smooth_move(current_pan, target, px.set_cam_pan_angle, 0.07)
+
+def steer(target):
+    global current_steer
+    current_steer = smooth_move(current_steer, target, px.set_dir_servo_angle, 0.04)
+
+px.stop()
+keep_head_up()
+move_head(0)
+
+for line in sys.stdin:
+    cmd = line.strip()
+    print("Received:", cmd, flush=True)
+
+    if cmd == "head_center":
+        px.stop()
+        move_head(0)
+
+    elif cmd == "head_right":
+        px.stop()
+        move_head(30)
+
+    elif cmd == "head_left":
+        px.stop()
+        move_head(-30)
+
+    elif cmd == "approach_center":
+        keep_head_up()
+        move_head(0)
+        steer(0)
+        px.forward(35)
+        time.sleep(2)
+        px.stop()
+
+    elif cmd == "approach_right":
+        keep_head_up()
+        move_head(0)
+
+        steer(25)
+        px.forward(30)
+        time.sleep(0.5)
+
+        steer(0)
+        px.forward(30)
+        time.sleep(1.5)
+
+        px.stop()
+
+    elif cmd == "approach_left":
+        keep_head_up()
+        move_head(0)
+
+        steer(-25)
+        px.forward(30)
+        time.sleep(0.5)
+
+        steer(0)
+        px.forward(30)
+        time.sleep(1.5)
+
+        px.stop()
+
+    elif cmd == "stop":
+        px.stop()
+
+    elif cmd == "quit":
+        px.stop()
+        move_head(0)
+        break
+"""
+
+ssh = paramiko.SSHClient()
+ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+ssh.connect(PI_IP, username=PI_USER, password=PI_PASSWORD)
+
+remote_file = "/home/soleiman/simple_person_approach_controller.py"
+
+sftp = ssh.open_sftp()
+with sftp.open(remote_file, "w") as f:
+    f.write(REMOTE_CONTROLLER_CODE)
+sftp.close()
+
+stdin, stdout, stderr = ssh.exec_command(
+    f"sudo -S python3 -u {remote_file}",
+    get_pty=True
+)
+
+stdin.write(PI_PASSWORD + "\n")
+stdin.flush()
+time.sleep(2)
+
+def send_robot_command(cmd):
+    stdin.write(cmd + "\n")
+    stdin.flush()
+    print("Sent:", cmd)
+
+model = YOLO("yolo11n.pt")
+
+cap = cv2.VideoCapture(CAMERA_URL)
+cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+def get_latest_frame():
+    for _ in range(8):
+        cap.grab()
+
+    ret, frame = cap.retrieve()
+
+    if not ret:
+        return None
+
+    frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    return frame
+
+def scan_for_person(scan_label):
+    start = time.time()
+    detection_count = 0
+    frame_count = 0
+
+    while time.time() - start < SCAN_TIME:
+        frame = get_latest_frame()
+
+        if frame is None:
+            continue
+
+        small_frame = cv2.resize(frame, (320, 240))
+
+        results = model(
+            small_frame,
+            imgsz=320,
+            conf=CONFIDENCE,
+            classes=[0],
+            verbose=False
+        )
+
+        boxes = results[0].boxes
+        person_detected = boxes is not None and len(boxes) > 0
+
+        if person_detected:
+            detection_count += 1
+
+        frame_count += 1
+
+        text = f"{scan_label}: detections {detection_count}/{frame_count}"
+        cv2.putText(frame, text, (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+
+        cv2.imshow("Repeated Fixed Person Approach", frame)
+
+        if cv2.waitKey(1) == ord("q"):
+            return "quit"
+
+    return detection_count >= 3
+
+def one_search_and_approach_cycle():
+    send_robot_command("stop")
+    time.sleep(0.3)
+
+    print("Looking center...")
+    send_robot_command("head_center")
+    time.sleep(2)
+
+    found = scan_for_person("Center scan")
+
+    if found == "quit":
+        return "quit"
+
+    if found:
+        print("Person found in center. Moving forward.")
+        send_robot_command("approach_center")
+        time.sleep(5)
+        return "continue"
+
+    print("No person in center. Looking right...")
+    send_robot_command("head_right")
+    time.sleep(3)
+
+    found = scan_for_person("Right scan")
+
+    if found == "quit":
+        return "quit"
+
+    if found:
+        print("Person found on right. Turning right a little, then moving forward.")
+        send_robot_command("approach_right")
+        time.sleep(7)
+        return "continue"
+
+    print("No person on right. Looking left...")
+    send_robot_command("head_left")
+    time.sleep(5)
+
+    found = scan_for_person("Left scan")
+
+    if found == "quit":
+        return "quit"
+
+    if found:
+        print("Person found on left. Turning left a little, then moving forward.")
+        send_robot_command("approach_left")
+        time.sleep(7)
+        return "continue"
+
+    print("No person found in this cycle.")
+    return "continue"
+
+try:
+    while True:
+        result = one_search_and_approach_cycle()
+
+        if result == "quit":
+            break
+
+finally:
+    send_robot_command("stop")
+    time.sleep(0.5)
+
+    send_robot_command("head_center")
+    time.sleep(0.5)
+
+    send_robot_command("quit")
+
+    cap.release()
+    cv2.destroyAllWindows()
+    ssh.close()
